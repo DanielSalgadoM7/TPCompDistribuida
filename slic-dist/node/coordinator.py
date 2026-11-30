@@ -1,219 +1,326 @@
-"""Lógica do líder: particiona a imagem, orquestra as iterações e agrega os centros."""
+"""SLIC leader: partition work, recover worker failures, and validate aggregation."""
+from __future__ import annotations
+
 import math
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from threading import Lock
 
 import grpc
 import numpy as np
 import slic_core
 import slic_pb2
+from failures import classify_rpc_error, retry_delay
 from skimage.color import rgb2lab
+from worker_pool import WorkerPool
 
-RPC_TIMEOUT = 30.0
+
+RPC_TIMEOUT = 30.0  # compatibility constant; runtime config overrides this value
+
+
+class JobExecutionError(RuntimeError):
+    pass
+
+
+class LeadershipChanged(JobExecutionError):
+    pass
 
 
 def _par(fn, items):
-    """Executa fn em paralelo (uma thread por item), preservando a ordem."""
-    with ThreadPoolExecutor(max_workers=len(items)) as ex:
-        return list(ex.map(fn, items))
-
-
-def _alive_nodes(stubs, clock):
-    alive = []
-    for nid, stub in sorted(stubs.items()):
-        try:
-            ack = stub.Heartbeat(slic_pb2.Ping(from_id=0, lamport=clock.send()), timeout=1.0)
-            clock.receive(ack.lamport)
-            alive.append(nid)
-        except grpc.RpcError:
-            pass
-    return alive
+    if not items:
+        return []
+    with ThreadPoolExecutor(max_workers=len(items)) as executor:
+        return list(executor.map(fn, items))
 
 
 def _rpc_error(action, nid, error):
     code = error.code()
+    detail = error.details() or code.name
     if code == grpc.StatusCode.DEADLINE_EXCEEDED:
-        return f"timeout ao {action} no nó {nid}"
+        return f"timeout ao {action} no nó {nid} após o deadline"
     if code == grpc.StatusCode.UNAVAILABLE:
-        return f"nó {nid} indisponível ao {action}"
-    return f"falha RPC {code.name} ao {action} no nó {nid}: {error.details()}"
+        return f"nó {nid} indisponível ao {action}: {detail}"
+    if code == grpc.StatusCode.RESOURCE_EXHAUSTED:
+        return f"nó {nid} sem recursos para {action}: {detail}"
+    return f"erro RPC {code.name} ao {action} no nó {nid}: {detail}"
 
 
-def process(req, stubs, clock, log):
-    """Executa um job completo e devolve um ImageResult."""
-    t0 = time.time()
-    h, w = req.height, req.width
-    if h <= 0 or w <= 0:
+def _runtime_config(config):
+    if config is not None:
+        return config
+    from runtime_config import DEFAULT_CONFIG
+    import copy
+    return copy.deepcopy(DEFAULT_CONFIG)
+
+
+def process(req, stubs, clock, log, election=None, config=None):
+    """Execute one complete job. A new leader must restart from the input image."""
+    settings = _runtime_config(config)
+    t0 = time.perf_counter()
+    height, width = req.height, req.width
+    if height <= 0 or width <= 0:
         raise ValueError("altura e largura devem ser maiores que zero")
-    if len(req.rgb) != h * w * 3:
+    if len(req.rgb) != height * width * 3:
         raise ValueError("buffer RGB deve conter exatamente altura x largura x 3 bytes")
-    if req.k < 0 or req.k > h * w:
+    if req.k < 0 or req.k > height * width:
         raise ValueError("k deve ser zero (padrão) ou estar entre 1 e a quantidade de pixels")
     if req.max_iter < 0:
         raise ValueError("max_iter não pode ser negativo")
     if not math.isfinite(req.compactness) or req.compactness < 0:
         raise ValueError("compactness deve ser um número finito não negativo")
-    m = req.compactness or 10.0
+    compactness = req.compactness or 10.0
     max_iter = req.max_iter or 10
-
-    rgb = np.frombuffer(req.rgb, dtype=np.uint8).reshape(h, w, 3)
-    lab = rgb2lab(rgb).astype(np.float32)
-    centers, s = slic_core.init_centers(lab, req.k or 500)
-    k = len(centers)
+    leader_id = election.id if election is not None else 0
+    leader_term = election.current_term if election is not None else 0
+    request_id = req.request_id or uuid.uuid4().hex
     job_id = uuid.uuid4().hex
 
-    nodes = _alive_nodes(stubs, clock)
+    rgb = np.frombuffer(req.rgb, dtype=np.uint8).reshape(height, width, 3)
+    lab = rgb2lab(rgb).astype(np.float32)
+    centers, step = slic_core.init_centers(lab, req.k or 500)
+    center_count = len(centers)
+    pool = WorkerPool(stubs, clock, log, leader_id, leader_term, settings)
+    nodes = pool.available()
     if not nodes:
-        raise RuntimeError("nenhum nó respondeu ao heartbeat")
-    # Faixas vazias não são válidas para o processamento SLIC.
-    nodes = nodes[:h]
-    bounds = np.linspace(0, h, len(nodes) + 1).astype(int)
-    parts = [{"partition": idx, "worker": nid, "start": int(r0), "end": int(r1),
-              "tasks": {}}
-             for idx, (nid, r0, r1) in enumerate(zip(nodes, bounds[:-1], bounds[1:]))]
-    unavailable = set()
-    unavailable_lock = Lock()
-    log(f"job {job_id}: {w}x{h}, K={k}, S={s}, workers={nodes}",
-        event_type="job_started", job_id=job_id)
+        raise JobExecutionError("nenhum worker respondeu ao heartbeat")
+    # There cannot be more nonempty horizontal strips than image rows.
+    nodes = nodes[:height]
+    bounds = np.linspace(0, height, len(nodes) + 1).astype(int)
+    parts = [{"partition": index, "worker": node_id,
+              "start": int(row_start), "end": int(row_end), "tasks": {}}
+             for index, (node_id, row_start, row_end) in enumerate(
+                 zip(nodes, bounds[:-1], bounds[1:]))]
+    log(f"job {job_id}: {width}x{height}, K={center_count}, S={step}, "
+        f"época={leader_term}, workers={nodes}", event_type="job_started",
+        job_id=job_id, message_id=request_id)
 
-    def task_for(part, iteration):
-        return part["tasks"].setdefault(iteration, {
-            "job_id": job_id, "partition": part["partition"], "iteration": iteration,
-            "worker": part["worker"], "state": "PENDING", "attempts": 0,
-            "result": None})
+    def part_job(part):
+        return f"{job_id}-{leader_term}-{part['partition']}"
 
-    def invoke(part, task, operation, make_request, action, prepare=None):
-        """Tenta a faixa em workers vivos; cada worker guarda seu próprio estado."""
+    def task_for(part, operation):
+        return part["tasks"].setdefault(operation, {
+            "job_id": job_id, "partition": part["partition"],
+            "operation": operation, "worker": part["worker"],
+            "state": "PENDING", "attempts": 0, "result": None,
+        })
+
+    def invoke(part, task, operation, request_factory, action, prepare=None):
         last_error = None
-        preferred = task["worker"]
-        candidates = [preferred] + [nid for nid in nodes if nid != preferred]
-        for nid in candidates:
-            with unavailable_lock:
-                if nid in unavailable:
+        attempted = set()
+        max_attempts = settings["retry"]["max_attempts"]
+        for attempt in range(1, max_attempts + 1):
+            candidates = pool.healthy_alternatives(task["worker"])
+            candidates = [node_id for node_id in candidates if node_id not in attempted] or candidates
+            if not candidates:
+                delay = retry_delay(attempt, settings["retry"]["backoff_base"],
+                                    settings["retry"]["backoff_max"],
+                                    settings["retry"]["jitter"])
+                log(f"job {job_id}: sem worker pronto; nova sondagem em {delay:.2f}s",
+                    event_type="worker_discovery_retry", job_id=job_id,
+                    message_id=f"partition-{part['partition']}")
+                time.sleep(delay)
+                candidates = pool.healthy_alternatives(task["worker"])
+                if not candidates:
+                    last_error = "nenhum worker disponível após nova verificação"
                     continue
-            part["worker"] = task["worker"] = nid
+            node_id = candidates[0]
+            old_worker = task["worker"]
+            task["worker"] = part["worker"] = node_id
             task["attempts"] += 1
             task["state"] = "RUNNING"
             try:
-                if nid != preferred and prepare is not None:
-                    prepare(stubs[nid], nid)
-                response = operation(stubs[nid], make_request(nid))
+                if prepare is not None and (node_id != old_worker or node_id in attempted):
+                    prepare(stubs[node_id], node_id)
+                response = operation(stubs[node_id], request_factory(node_id),
+                                     settings["timeouts"]["worker_rpc"])
                 if hasattr(response, "lamport"):
                     clock.receive(response.lamport)
                 task["state"] = "COMPLETED"
                 task["result"] = response
                 return response
             except grpc.RpcError as error:
-                last_error = _rpc_error(action, nid, error)
-                with unavailable_lock:
-                    unavailable.add(nid)
+                disposition = classify_rpc_error(error, task["operation"])
+                last_error = _rpc_error(action, node_id, error)
+                if error.code() == grpc.StatusCode.ABORTED:
+                    task["state"] = "FAILED"
+                    raise LeadershipChanged(
+                        f"época de liderança {leader_term} rejeitada pelo nó {node_id}; "
+                        "o job foi interrompido para evitar aceitar mensagens antigas"
+                    ) from error
+                if disposition == "fatal":
+                    task["state"] = "FAILED"
+                    log(f"job {job_id}: {last_error}; erro não transitório, retry cancelado",
+                        event_type="rpc_fatal", job_id=job_id,
+                        message_id=f"partition-{part['partition']}")
+                    raise JobExecutionError(last_error) from error
+                if disposition == "retry":
+                    pool.mark_unavailable(node_id, last_error)
+                else:
+                    # NOT_FOUND means the worker restarted and its volatile job state is gone.
+                    attempted.add(node_id)
                 task["state"] = "PENDING"
-                log(f"job {job_id} faixa {part['partition']}: {last_error}; tentando outro worker",
-                    event_type="rpc_failure", job_id=job_id,
-                    message_id=f"partition-{part['partition']}")
+                delay = retry_delay(attempt, settings["retry"]["backoff_base"],
+                                    settings["retry"]["backoff_max"],
+                                    settings["retry"]["jitter"])
+                log(f"job {job_id} partição {part['partition']} tentativa {attempt}/"
+                    f"{max_attempts}: {last_error}; próxima tentativa em {delay:.2f}s",
+                    event_type="rpc_retry", job_id=job_id,
+                    message_id=f"partition-{part['partition']}-{task['operation']}")
+                if attempt < max_attempts:
+                    time.sleep(delay)
+            except JobExecutionError:
+                raise
+            except Exception as error:
+                task["state"] = "FAILED"
+                raise JobExecutionError(
+                    f"falha local ao {action} na partição {part['partition']}: "
+                    f"{type(error).__name__}: {error}"
+                ) from error
         task["state"] = "FAILED"
-        raise RuntimeError(last_error or
-                           f"job {job_id} faixa {part['partition']}: nenhum worker disponível")
+        raise JobExecutionError(
+            f"limite de {max_attempts} tentativas excedido na partição "
+            f"{part['partition']} ({action}); última falha: "
+            f"{last_error or 'nenhum worker disponível'}")
 
-    # Identificador independente por faixa: chamadas atrasadas de um worker não
-    # alteram o estado nem os resultados mantidos por outro worker.
-    def part_job(part):
-        return f"{job_id}-{part['partition']}"
+    def make_strip(part):
+        return slic_pb2.Strip(
+            lamport=clock.send(), job_id=part_job(part),
+            row_start=part["start"], row_end=part["end"], width=width,
+            lab_data=lab[part["start"]:part["end"]].tobytes(),
+            partition=part["partition"], leader_id=leader_id,
+            leader_term=leader_term)
 
-    # 1) envia cada faixa uma única vez
     def load(part):
-        r0, r1 = part["start"], part["end"]
-        task = task_for(part, "load")
-        return invoke(part, task, lambda stub, msg: stub.LoadStrip(msg, timeout=RPC_TIMEOUT),
-                      lambda _nid: slic_pb2.Strip(lamport=clock.send(), job_id=part_job(part),
-                          row_start=r0, row_end=r1, width=w, lab_data=lab[r0:r1].tobytes()),
-                      "carregar faixa")
+        task = task_for(part, "load_strip")
+        return invoke(part, task,
+                      lambda stub, request, timeout: stub.LoadStrip(request, timeout=timeout),
+                      lambda _node_id: make_strip(part), "carregar faixa")
 
     _par(load, parts)
-    log(f"job {job_id}: faixas enviadas", event_type="strips_loaded", job_id=job_id)
+    log(f"job {job_id}: {len(parts)} faixas carregadas", event_type="strips_loaded",
+        job_id=job_id, message_id=request_id)
 
     def load_on(stub, part):
-        ack = stub.LoadStrip(slic_pb2.Strip(lamport=clock.send(), job_id=part_job(part),
-            row_start=part["start"], row_end=part["end"], width=w,
-            lab_data=lab[part["start"]:part["end"]].tobytes()), timeout=RPC_TIMEOUT)
-        clock.receive(ack.lamport)
+        response = stub.LoadStrip(make_strip(part),
+                                  timeout=settings["timeouts"]["worker_rpc"])
+        clock.receive(response.lamport)
 
     final_iteration = -1
     final_values = None
 
-    # 2) loop de iterações: só centros e somas parciais trafegam
-    for it in range(max_iter):
-        vals = centers.ravel().tolist()
-        final_iteration, final_values = it, vals
+    def make_centers(part, iteration, values):
+        return slic_pb2.Centers(
+            lamport=clock.send(), job_id=part_job(part), iteration=iteration,
+            values=values, step=step, compactness=compactness,
+            partition=part["partition"], leader_id=leader_id,
+            leader_term=leader_term)
 
-        def restore_iteration(stub, part, iteration, iteration_values):
-            load_on(stub, part)
-            response = stub.RunIteration(slic_pb2.Centers(lamport=clock.send(),
-                job_id=part_job(part), iteration=iteration, values=iteration_values,
-                step=s, compactness=m), timeout=RPC_TIMEOUT)
-            clock.receive(response.lamport)
+    def restore_iteration(stub, part, iteration, values):
+        load_on(stub, part)
+        response = stub.RunIteration(
+            make_centers(part, iteration, values),
+            timeout=settings["timeouts"]["worker_rpc"])
+        clock.receive(response.lamport)
+        if (response.job_id != part_job(part) or response.partition != part["partition"] or
+                response.iteration != iteration or response.leader_term != leader_term):
+            raise JobExecutionError("worker retornou metadados inconsistentes ao restaurar faixa")
 
-        def run(part, it=it, vals=vals):
-            task = task_for(part, it)
-            for _attempt in range(3):
-                r = invoke(part, task, lambda stub, request: stub.RunIteration(
-                    request, timeout=RPC_TIMEOUT),
-                    lambda _nid: slic_pb2.Centers(lamport=clock.send(), job_id=part_job(part),
-                        iteration=it, values=vals, step=s, compactness=m),
-                    "executar iteração",
-                    prepare=lambda stub, _nid: restore_iteration(stub, part, it, vals))
-                if r.iteration == it and len(r.sums) == k * 5 and len(r.counts) == k:
-                    result = (np.asarray(r.sums, dtype=np.float64).reshape(k, 5),
-                              np.asarray(r.counts, dtype=np.int64))
-                    task["result"] = result
-                    return result
-                log(f"job {job_id} faixa {part['partition']}: resposta inválida para iteração {it}")
-            task["state"] = "FAILED"
-            raise RuntimeError(f"resultado inválido na faixa {part['partition']}, iteração {it}")
+    for iteration in range(max_iter):
+        values = centers.ravel().tolist()
+        final_iteration, final_values = iteration, values
+
+        def run(part):
+            task = task_for(part, f"run_iteration:{iteration}")
+            response = invoke(
+                part, task,
+                lambda stub, request, timeout: stub.RunIteration(request, timeout=timeout),
+                lambda _node_id: make_centers(part, iteration, values),
+                "executar iteração",
+                prepare=lambda stub, _node_id: restore_iteration(
+                    stub, part, iteration, values))
+            if (response.job_id != part_job(part) or response.partition != part["partition"] or
+                    response.iteration != iteration or response.leader_term != leader_term):
+                raise JobExecutionError(
+                    f"resposta incompatível com job/faixa/época na iteração {iteration}"
+                )
+            if len(response.sums) != center_count * 5 or len(response.counts) != center_count:
+                raise JobExecutionError(f"quantidade de somas inválida na partição {part['partition']}")
+            partial_sums = np.asarray(response.sums, dtype=np.float64).reshape(center_count, 5)
+            partial_counts = np.asarray(response.counts, dtype=np.int64)
+            if (not np.isfinite(partial_sums).all() or (partial_counts < 0).any()):
+                raise JobExecutionError(f"parciais inválidas na partição {part['partition']}")
+            task["result"] = (partial_sums, partial_counts)
+            return partial_sums, partial_counts
 
         results = _par(run, parts)
-        sums = sum(r[0] for r in results)
-        counts = sum(r[1] for r in results)
+        sums = np.sum([result[0] for result in results], axis=0)
+        counts = np.sum([result[1] for result in results], axis=0)
+        if not np.isfinite(sums).all() or (counts < 0).any():
+            raise JobExecutionError("agregação produziu somas ou contagens inválidas")
         centers, residual = slic_core.update_centers(sums, counts, centers)
-        log(f"job {job_id}: iteração {it} resíduo={residual:.3f}")
+        log(f"job {job_id}: iteração {iteration} resíduo={residual:.3f}",
+            event_type="iteration_completed", job_id=job_id,
+            message_id=f"iteration-{iteration}", iteration=iteration)
         if residual < 0.1:
             break
 
-    # 3) coleta os rótulos e monta o mapa completo
-    def get(part):
-        task = task_for(part, f"labels-{final_iteration}")
-        def restore(stub, _nid):
-            load_on(stub, part)
-            response = stub.RunIteration(slic_pb2.Centers(lamport=clock.send(),
-                job_id=part_job(part), iteration=final_iteration, values=final_values,
-                step=s, compactness=m), timeout=RPC_TIMEOUT)
-            clock.receive(response.lamport)
-        r = invoke(part, task, lambda stub, request: stub.GetLabels(request, timeout=RPC_TIMEOUT),
-                   lambda _nid: slic_pb2.JobRef(lamport=clock.send(), job_id=part_job(part)),
-                   "coletar rótulos", prepare=restore)
+    if final_iteration < 0 or final_values is None:
+        raise JobExecutionError("job terminou sem executar uma iteração")
+
+    def get_labels(part):
+        task = task_for(part, f"get_labels:{final_iteration}")
+        response = invoke(
+            part, task,
+            lambda stub, value, timeout: stub.GetLabels(value, timeout=timeout),
+            lambda _node_id: slic_pb2.JobRef(
+                lamport=clock.send(), job_id=part_job(part), partition=part["partition"],
+                iteration=final_iteration, leader_id=leader_id, leader_term=leader_term),
+            "coletar rótulos",
+            prepare=lambda stub, _node_id: restore_iteration(
+                stub, part, final_iteration, final_values))
         expected_rows = part["end"] - part["start"]
-        if (r.row_start != part["start"] or r.row_end != part["end"] or r.width != w or
-                len(r.labels) != expected_rows * w * np.dtype(np.int32).itemsize):
-            task["state"] = "FAILED"
-            raise RuntimeError(f"worker retornou faixa inválida para a partição {part['partition']}")
-        return r.row_start, np.frombuffer(r.labels, dtype=np.int32).reshape(expected_rows, w)
+        if (response.job_id != part_job(part) or response.partition != part["partition"] or
+                response.iteration != final_iteration or response.leader_term != leader_term or
+                response.row_start != part["start"] or response.row_end != part["end"] or
+                response.width != width or
+                len(response.labels) != expected_rows * width * np.dtype(np.int32).itemsize):
+            raise JobExecutionError(f"rótulos inválidos na partição {part['partition']}")
+        strip = np.frombuffer(response.labels, dtype=np.int32).reshape(expected_rows, width)
+        # SLIC can leave a pixel without a nearby center after centers move.
+        # Keep its -1 sentinel until the global connectivity pass fills it,
+        # matching slic_local(); reject impossible IDs before that pass.
+        if (strip < -1).any() or (strip >= center_count).any():
+            raise JobExecutionError(f"índice de rótulo fora do intervalo na partição {part['partition']}")
+        return part["partition"], response.row_start, strip
 
-    returned = sorted(_par(get, parts), key=lambda item: item[0])
+    returned = sorted(_par(get_labels, parts), key=lambda item: item[0])
     expected_start = 0
-    for row_start, strip in returned:
+    for expected_partition, (partition, row_start, strip) in enumerate(returned):
+        if partition != expected_partition:
+            raise JobExecutionError("agregação contém partição duplicada ou ausente")
         if row_start != expected_start:
-            raise RuntimeError("agregação incompleta: há lacunas ou sobreposições entre faixas")
+            raise JobExecutionError("agregação contém lacuna ou sobreposição entre faixas")
         expected_start += strip.shape[0]
-    if not returned or expected_start != h:
-        raise RuntimeError("agregação incompleta: as faixas não cobrem a imagem")
-    labels = np.concatenate([item[1] for item in returned], axis=0)
-    labels = slic_core.enforce_connectivity(labels, s)
-    elapsed = time.time() - t0
-    log(f"job {job_id}: concluído, {labels.max() + 1} superpixels em {elapsed:.2f}s",
-        event_type="job_completed", job_id=job_id)
+    if not returned or expected_start != height:
+        raise JobExecutionError("agregação incompleta: as faixas não cobrem a imagem")
 
-    return slic_pb2.ImageResult(lamport=clock.send(), ok=True, width=w, height=h,
-                                labels=labels.tobytes(), num_superpixels=int(labels.max() + 1),
-                                elapsed=elapsed)
+    labels = np.concatenate([item[2] for item in returned], axis=0)
+    labels = slic_core.enforce_connectivity(labels, step)
+    if (labels.shape != (height, width) or (labels < 0).any() or
+            not np.isfinite(labels).all()):
+        raise JobExecutionError("mapa final de rótulos inválido")
+    participant_ids = sorted({part["worker"] for part in parts})
+    elapsed = time.perf_counter() - t0
+    log(f"job {job_id}: concluído, {labels.max() + 1} superpixels em {elapsed:.2f}s; "
+        f"participantes={participant_ids}", event_type="job_completed",
+        job_id=job_id, message_id=request_id)
+    status = (slic_pb2.JOB_RESTARTED if req.retry_after_failure
+              else slic_pb2.JOB_COMPLETED)
+    message = ("job reiniciado desde o início após falha da tentativa anterior"
+               if req.retry_after_failure else "")
+    return slic_pb2.ImageResult(
+        lamport=clock.send(), ok=True, message=message, request_id=request_id,
+        status=status, leader_id=leader_id, leader_term=leader_term,
+        participants=participant_ids,
+        width=width, height=height, labels=labels.tobytes(),
+        num_superpixels=int(labels.max() + 1), elapsed=elapsed)
