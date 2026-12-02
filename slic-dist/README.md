@@ -1,8 +1,8 @@
 # SLIC Distribuído
 
-Implementação acadêmica de segmentação de imagens com SLIC e distribuição do processamento entre processos Python que se comunicam por gRPC. O projeto atende ao contexto da disciplina de Computação Distribuída da PUC Minas, curso de Engenharia de Computação, conforme o enunciado fornecido ao grupo. Este README descreve o código atual; não há resultados de benchmark ou de execução aqui reportados.
+Implementação acadêmica de segmentação de imagens com SLIC e distribuição do processamento entre processos Python que se comunicam por gRPC. O projeto atende ao contexto da disciplina de Computação Distribuída da PUC Minas, curso de Engenharia de Computação, conforme o enunciado fornecido ao grupo. Este README descreve o código atual; os resultados de execução e benchmark estão registrados nos READMEs de testes e benchmark.
 
-O README da raiz é apenas um índice. Esta é a documentação técnica principal. Um relatório de auditoria e das alterações está em [`docs/RELATORIO_TECNICO.md`](../docs/RELATORIO_TECNICO.md).
+O README da raiz é apenas um índice. Esta é a documentação técnica principal. [`docs/RELATORIO_TECNICO.md`](../docs/RELATORIO_TECNICO.md) preserva o retrato da auditoria estática de 31/10/2026, anterior às alterações descritas nesta rodada.
 
 ## Objetivo e motivação
 
@@ -45,21 +45,22 @@ RPC permite invocar uma operação remota através de uma interface. Protocol Bu
 
 | RPC | Uso no projeto |
 |---|---|
-| `SubmitImage(ImageRequest) → ImageResult` | Cliente envia imagem e parâmetros ao nó que acredita ser líder; resposta também pode indicar `leader_id`. |
+| `SubmitImage(ImageRequest) → ImageResult` | Cliente envia imagem e parâmetros, com ID idempotente; resposta inclui estado, líder, época e participantes. |
 | `LoadStrip(Strip) → Ack` | Líder carrega Lab e limites de uma faixa no worker. |
 | `RunIteration(Centers) → PartialSums` | Worker atribui pixels e retorna somas e contagens da iteração. |
 | `GetLabels(JobRef) → LabelStrip` | Líder coleta rótulos e limites da partição. |
 | `Election(ElectionMsg) → ElectionAnswer` | Nó participa da eleição Bully respondendo que está ativo. |
 | `Coordinator(CoordinatorMsg) → Ack` | Anúncio do novo líder. |
 | `Heartbeat(Ping) → Ack` | Verificação de liveness. |
+| `Status(StatusRequest) → NodeStatus` | Consulta prontidão, líder, época e jobs ativos. |
 
-As chamadas de processamento são unary (uma requisição e uma resposta). As chamadas internas de faixa usam timeout de 30 segundos; heartbeat e mensagens de eleição usam timeout menor no módulo de eleição. O cliente limita `SubmitImage` a 180 segundos.
+As chamadas são unary (uma requisição e uma resposta). Timeouts, intervalos de heartbeat, tentativas e limites de concorrência ficam em `config.yaml`.
 
 ### Bully e heartbeat
 
-Cada nó tem um ID inteiro positivo definido em `config.yaml`. Após atraso de inicialização, o nó consulta por RPC os nós de IDs maiores. Se nenhum responder, anuncia-se líder; se algum responder, aguarda o anúncio de coordenador e reinicia a eleição se ele não chegar. O nó que recebe pedido de eleição de ID menor inicia sua própria eleição.
+Cada nó tem um ID inteiro positivo definido em `config.yaml`. Após atraso de inicialização, o nó consulta por RPC os demais nós. Se nenhum nó de ID maior responder, anuncia-se líder; se algum responder, aguarda o anúncio de coordenador e reinicia a eleição se ele não chegar. O nó que recebe pedido de eleição de ID menor participa da eleição se ainda não conhece um líder válido.
 
-Um nó que não é líder verifica o líder conhecido a cada dois segundos, com timeout de um segundo; duas falhas seguidas iniciam eleição. A leitura e atualização local da liderança são sincronizadas para que uma resposta atrasada de heartbeat não apague um anúncio recebido em paralelo. Anúncios com IDs desconhecidos ou menores do que o ID local são ignorados, e o nó dispara eleição no segundo caso. O protocolo atual não possui termo/época, quorum, consenso formal ou estado replicado. Um anúncio atrasado de um ID superior ainda não pode ser correlacionado a uma eleição específica; heartbeat pode detectar posteriormente que o líder não responde. Recuperar um job após falha do líder não está implementado.
+Cada nó que não é líder verifica o líder conhecido por heartbeat; duas falhas seguidas iniciam eleição. Cada campanha e tarefa tem um termo de liderança monotônico. O maior termo observado é persistido localmente em arquivo JSON via substituição atômica, e mensagens de tarefas com termo antigo são recusadas. Essa persistência é local, não replicada. O Bully não fornece quorum nem consenso: uma partição de rede ainda pode criar visões diferentes de liderança.
 
 ### Relógios lógicos de Lamport
 
@@ -69,9 +70,11 @@ O timestamp ordena eventos causalmente relacionados, mas timestamps iguais em pr
 
 ### Falhas e idempotência
 
-O coordenador faz heartbeat antes do job. Se `LoadStrip`, `RunIteration` ou `GetLabels` retorna erro RPC ou timeout, marca o worker indisponível para aquele job e tenta outro nó inicialmente ativo. Para um worker substituto, recarrega a faixa e repete a iteração necessária. As partições têm IDs derivados de UUID do job e índice; respostas recebidas são agregadas somente uma vez por partição. Uma resposta atrasada no worker anterior não é incluída naquela agregação. O worker serializa operações do mesmo job com lock, armazena a resposta da iteração mais recente e mantém o mapa de rótulos para retries de `GetLabels`.
+O coordenador classifica erros gRPC. `UNAVAILABLE`, `DEADLINE_EXCEEDED` e `RESOURCE_EXHAUSTED` recebem tentativas limitadas com backoff exponencial e jitter; `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `INTERNAL` e inconsistências são reportados sem retry genérico. O worker indisponível entra em quarentena temporária. A descoberta é atualizada a cada tentativa, então nós que reiniciam podem voltar a participar.
 
-Esse mecanismo não cancela cálculo que excedeu timeout. Um worker lento pode continuar consumindo CPU enquanto o substituto reexecuta a faixa. Falhas de RPC não recuperáveis ou ausência de workers terminam o job com erro informado ao cliente. A lista de tentativas vem dos nós que estavam vivos no início; nós que voltam depois não entram no job atual. Não há retomada depois da queda do líder, persistência durável, réplica ou transação distribuída.
+Para um worker substituto, o coordenador recarrega a faixa e repete a iteração necessária. As tarefas carregam job, partição, operação, iteração e termo. Resultados parciais são agregados uma vez por partição; antes de responder, o líder confere metadados, cobertura das linhas, dimensões e índices de rótulos. O worker serializa operações do mesmo job com lock e reutiliza respostas idempotentes. O cliente envia um ID de requisição; o líder coalesce duplicatas simultâneas e armazena resultados concluídos num cache limitado por quantidade, tempo e bytes. Reutilizar o ID com payload diferente é recusado. Esses caches são voláteis e não sobrevivem a reinicialização.
+
+Se o líder cai durante um job, a nova época impede que mensagens antigas sejam aceitas. Como não há checkpoint nem estado replicado, o job antigo não é continuado. O cliente descobre o novo líder e pode reenviar a imagem com o mesmo ID; uma resposta marcada `JOB_RESTARTED` informa explicitamente que o cálculo começou do início. Falha de recuperação, ausência de workers ou erro não transitório terminam com estado e mensagem explícitos. Não há RPC dedicada para cancelar um job: timeout ou Ctrl+C encerram a espera local, mas não garantem que a computação remota pare. O gRPC também não interrompe necessariamente um cálculo que ultrapassou deadline; o worker lento pode ainda consumir CPU enquanto o substituto repete a faixa.
 
 ## Arquitetura e fluxo de mensagens
 
@@ -95,7 +98,7 @@ Os workers são os nós da configuração que respondem ao heartbeat, incluindo 
 ```text
 TPCompDistribuida/
 ├── README.md                     # índice para esta documentação
-├── docs/RELATORIO_TECNICO.md     # auditoria e registro das alterações
+├── docs/RELATORIO_TECNICO.md     # retrato da auditoria estática histórica
 └── slic-dist/
     ├── client.py                 # valida imagem, envia RPC e grava visualização
     ├── config.yaml               # IDs, hosts e portas dos nós
@@ -109,6 +112,9 @@ TPCompDistribuida/
     ├── node/slic_pb2.py          # mensagens Protobuf geradas
     ├── node/slic_pb2_grpc.py     # stubs/handlers gRPC gerados
     ├── test_stale.py             # utilitário manual para mensagens antigas
+    ├── tests/                    # testes unitários e de integração com processos
+    ├── benchmarks/                # métricas, execução reproduzível e gráficos
+    └── scripts/check_cluster.py  # consulta status dos nós configurados
     ├── foto.jpg                  # imagem de entrada incluída
     └── logs/                     # arquivos de log por nó
 ```
@@ -117,7 +123,7 @@ TPCompDistribuida/
 
 ## Requisitos e instalação
 
-As versões em `requirements.txt` fixam gRPC/Protobuf de acordo com as versões exigidas pelos arquivos gerados, além das bibliotecas numéricas usadas pelo código. O README especifica Python 3.10 ou superior compatível com esses pacotes. A combinação não foi instalada ou executada durante esta auditoria.
+As versões de execução estão fixadas em `requirements.txt`. Python 3.10 ou superior compatível com essas versões é recomendado. Dependências para testes e gráficos estão em `requirements-dev.txt`.
 
 ### Windows PowerShell
 
@@ -127,6 +133,7 @@ py -3.10 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
+python -m pip install -r requirements-dev.txt
 python -m grpc_tools.protoc -I proto --python_out=node --grpc_python_out=node proto/slic.proto
 ```
 
@@ -138,6 +145,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
+python -m pip install -r requirements-dev.txt
 python -m grpc_tools.protoc -I proto --python_out=node --grpc_python_out=node proto/slic.proto
 ```
 
@@ -166,7 +174,7 @@ python node/server.py --id 2
 python node/server.py --id 3
 ```
 
-`server.py` aceita `--id` (obrigatório) e `--config` (padrão `config.yaml`). O processo aguarda a eleição inicial; o maior ID acessível tende a vencer Bully. Depois, no mesmo diretório, submeta uma imagem:
+`server.py` aceita `--id` (obrigatório) e `--config` (padrão `config.yaml`). O processo aguarda a eleição inicial; o maior ID acessível tende a vencer Bully. Consulte a prontidão, líder e termo com `python scripts/check_cluster.py --config config.yaml`. Depois, no mesmo diretório, submeta uma imagem:
 
 ```powershell
 python client.py foto.jpg --k 800 --out resultado.png
@@ -174,23 +182,23 @@ python client.py foto.jpg --k 800 --out resultado.png
 
 Argumentos do cliente: `image` (caminho obrigatório), `--k` (superpixels desejados, padrão 500), `--m` (compactness, padrão 10), `--iter` (iterações máximas, padrão 10) e `--out` (saída, padrão `resultado.png`). O cliente converte a imagem para três canais RGB de 8 bits, tenta nós por ID decrescente e segue `leader_id` quando outro nó informa o líder. O resultado é salvo como imagem com os limites dos superpixels.
 
-O timeout do cliente é 180 segundos para o job completo; excedê-lo não cancela o cálculo já iniciado no líder. As chamadas internas têm seus próprios timeouts e política de redistribuição descrita acima.
+O timeout padrão do cliente é 180 segundos para descoberta, submissão e nova tentativa. Excedê-lo não garante que o cálculo já iniciado no líder seja cancelado. Pode-se fornecer `--timeout` e `--request-id`.
 
 ## Logs e ferramenta de mensagens antigas
 
-Cada nó grava `logs/node_<id>.log`, relativo ao diretório de execução. Na inicialização, o arquivo daquele ID é zerado. As linhas são CSV: timestamp Lamport, ID do nó, tipo de evento, job, mensagem, iteração e descrição. Campos indisponíveis ficam vazios. `rpc_failure` identifica falhas RPC e os eventos do job registram início, faixas carregadas e conclusão.
+Cada nó grava `logs/node_<id>.log`, relativo ao diretório de execução. Na inicialização, o arquivo daquele ID é zerado. As linhas são CSV: horário UTC, contador Lamport, ID do nó, tipo de evento, job, mensagem, iteração, termo e descrição. Campos indisponíveis ficam vazios. Os eventos do job registram início, faixas carregadas, retries e conclusão.
 
 PowerShell, para ordenar os registros por relógio e desempatar pelo ID do nó:
 
 ```powershell
-$logs = Get-Content .\logs\node_*.log | ConvertFrom-Csv -Header timestamp,node,type,job,message,iteration,event
-$logs | Sort-Object @{Expression={[long]$_.timestamp}}, @{Expression={[int]$_.node}} | Format-Table
+$logs = Get-Content .\logs\node_*.log | ConvertFrom-Csv -Header utc,lamport,node,type,job,message,iteration,term,event
+$logs | Sort-Object @{Expression={[long]$_.lamport}}, @{Expression={[int]$_.node}} | Format-Table
 ```
 
 Bash:
 
 ```bash
-cat logs/node_*.log | sort -t, -k1,1n -k2,2n
+cat logs/node_*.log | sort -t, -k2,2n -k3,3n
 ```
 
 `test_stale.py` é um utilitário manual para enviar iterações com timestamps antigos. Ele espera um nó acessível no primeiro item de `config.yaml`. Não o execute contra um job de produção; sua finalidade é exercitar os handlers de descarte e cache.
@@ -199,22 +207,26 @@ cat logs/node_*.log | sort -t, -k1,1n -k2,2n
 
 | Mecanismo | Situação no código atual |
 |---|---|
-| RPC cliente/líder/worker | Implementado com gRPC unary e mensagens Protobuf; não validado em execução nesta revisão. |
-| SLIC distribuído | Particionamento, cálculo de parciais, agregação e conectividade implementados; equivalência numérica não comparada com `slic_local`. |
+| RPC cliente/líder/worker | Implementado com gRPC unary e mensagens Protobuf; há testes de integração com processos reais. |
+| SLIC distribuído | Particionamento, cálculo de parciais, agregação, validações e conectividade implementados; o benchmark compara a segmentação com `slic_local` via ARI. |
 | Paralelismo | Chamadas por partição executadas em `ThreadPoolExecutor`. |
-| Bully/heartbeat | Implementados com timeout e detecção por falhas consecutivas; sem termos de eleição ou consenso formal. |
+| Bully/heartbeat | Implementados com timeouts, detecção por falhas consecutivas e termos persistidos localmente; sem quorum ou consenso formal. |
 | Lamport | `tick`, `send`, `receive` e log timestamped implementados; timestamps não são IDs de tarefa. |
-| Idempotência | Cache em memória por job/partição/iteração no worker; sem persistência e com retenção limitada. |
-| Falha de worker | Timeout/erro tenta outro worker que respondeu inicialmente ao heartbeat; o job falha se não houver candidato restante. |
-| Falha do líder | Eleição pode escolher outro líder, mas estado do job não é replicado e não há retomada. |
-| Desempenho | Existe referência local `slic_local`; não há comparação executada distribuído versus local. |
+| Idempotência | Cache limitado de requisições do cliente e cache de worker por job/partição/iteração; volátil. |
+| Falha de worker | Erros transitórios são limitados e tentam workers redescobertos; sem alternativa, o job termina explicitamente. |
+| Falha do líder | Nova época rejeita mensagens antigas; cliente reenvia a imagem e reinicia o job sem checkpoint, identificado no resultado. |
+| Desempenho | Benchmark reproduzível compara SLIC local e RPC distribuído e exporta CSV, JSON e gráficos. |
 | Réplicas/2PC | Não implementados. |
 | Segurança | Sem TLS ou autenticação; rede confiável necessária. |
 
-O worker guarda a faixa Lab, rótulos e resposta da iteração mais recente durante um job. Ao devolver rótulos, converte o mapa em bytes e libera os arrays Lab/rótulos e cache de somas. Jobs inativos há mais de uma hora são removidos de forma preguiçosa ao receber heartbeat ou uma nova faixa; jobs concluídos também podem ser removidos para manter o dicionário abaixo de 64 entradas. Isso não é armazenamento durável nem limite de memória por bytes. Uma operação que excede timeout pode continuar executando no worker original.
+O worker guarda a faixa Lab, rótulos e resposta da iteração mais recente durante um job. O cache de requisições limita entradas, TTL e bytes de resposta; os jobs de worker têm TTL e quantidade configurados. Isso não equivale a armazenamento durável nem limita todos os buffers temporários por bytes. Uma operação que excede timeout pode continuar executando no worker original.
 
 ## Trabalhos futuros e entregas acadêmicas
 
 Para a primeira entrega, o relatório do artigo deve explicar o problema, arquitetura, payloads RPC, Bully, Lamport, desafios e contribuição individual, com evidências de execução realmente coletadas pelo grupo.
 
-Para a segunda entrega, são necessários tratamento de falhas adequado e pelo menos uma expansão acadêmica escolhida pelo grupo: análise comparativa de desempenho, controle de réplicas ou consistência transacional. A implementação atual não apresenta resultados de desempenho e não implementa réplicas ou Two-Phase Commit. Também são evoluções possíveis persistir estado, recuperar jobs após falha do líder, autenticar/cifrar a comunicação e avaliar mais workers. O relatório interno documenta estado e riscos; ele não substitui o artigo da disciplina.
+Para executar os testes e benchmark, consulte [`tests/README.md`](tests/README.md) e [`benchmarks/README.md`](benchmarks/README.md). Os resultados exportados são específicos da máquina e devem ser analisados antes de afirmar ganho de desempenho. O sistema não implementa réplicas, Two-Phase Commit, checkpoint de jobs, TLS ou autenticação. O relatório histórico de auditoria documenta o estado anterior; estes READMEs descrevem a implementação e validação atuais. Nenhum deles substitui o artigo da disciplina.
+
+## Validação entre computadores Windows
+
+O roteiro detalhado para validar dois computadores na mesma rede está em [NETWORK_TEST.md](NETWORK_TEST.md). A configuração usa IPs alcançáveis, listener IPv4 `0.0.0.0` e regras de entrada no Firewall do Windows. A execução física em duas máquinas ainda depende do grupo.

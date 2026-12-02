@@ -12,6 +12,16 @@ service Node {
   rpc Election(ElectionMsg) returns (ElectionAnswer);
   rpc Coordinator(CoordinatorMsg) returns (Ack);
   rpc Heartbeat(Ping) returns (Ack);
+  rpc Status(StatusRequest) returns (NodeStatus);
+}
+
+enum JobStatus {
+  JOB_STATUS_UNSPECIFIED = 0;
+  JOB_COMPLETED = 1;
+  JOB_RESTARTED = 2;
+  JOB_INTERRUPTED = 3;
+  JOB_CANCELLED = 4;
+  JOB_FAILED = 5;
 }
 
 // ---------- cliente <-> líder ----------
@@ -23,6 +33,8 @@ message ImageRequest {
   int32 k = 5;              // número desejado de superpixels
   float compactness = 6;    // parâmetro m do SLIC
   int32 max_iter = 7;
+  string request_id = 8;    // idempotência da submissão do cliente
+  bool retry_after_failure = 9; // solicitação reenviada após perda de resposta/líder
 }
 
 message ImageResult {
@@ -35,6 +47,10 @@ message ImageResult {
   bytes labels = 7;         // int32, linha a linha
   int32 num_superpixels = 8;
   double elapsed = 9;       // segundos
+  JobStatus status = 10;
+  string request_id = 11;
+  int64 leader_term = 12;
+  repeated int32 participants = 13; // nós que efetivamente processaram faixas
 }
 
 // ---------- líder <-> workers ----------
@@ -45,6 +61,9 @@ message Strip {
   int32 row_end = 4;        // última linha + 1
   int32 width = 5;
   bytes lab_data = 6;       // float32 (L,a,b), linha a linha
+  int32 partition = 7;
+  int32 leader_id = 8;
+  int64 leader_term = 9;
 }
 
 message Centers {
@@ -54,6 +73,9 @@ message Centers {
   repeated float values = 4;   // K*5: l, a, b, x, y
   float step = 5;              // S
   float compactness = 6;       // m
+  int32 partition = 7;
+  int32 leader_id = 8;
+  int64 leader_term = 9;
 }
 
 message PartialSums {
@@ -61,11 +83,18 @@ message PartialSums {
   int32 iteration = 2;
   repeated double sums = 3;    // K*5
   repeated int32 counts = 4;   // K
+  string job_id = 5;
+  int32 partition = 6;
+  int64 leader_term = 7;
 }
 
 message JobRef {
   int64 lamport = 1;
   string job_id = 2;
+  int32 partition = 3;
+  int32 iteration = 4;
+  int32 leader_id = 5;
+  int64 leader_term = 6;
 }
 
 message LabelStrip {
@@ -74,11 +103,49 @@ message LabelStrip {
   int32 row_end = 3;
   int32 width = 4;
   bytes labels = 5;            // int32, linha a linha
+  string job_id = 6;
+  int32 partition = 7;
+  int32 iteration = 8;
+  int32 leader_id = 9;
+  int64 leader_term = 10;
 }
 
 // ---------- eleição / liveness ----------
-message Ack { bool ok = 1; int64 lamport = 2; }
-message Ping { int32 from_id = 1; int64 lamport = 2; }
-message ElectionMsg { int32 from_id = 1; int64 lamport = 2; }
-message ElectionAnswer { bool alive = 1; int64 lamport = 2; }
-message CoordinatorMsg { int32 leader_id = 1; int64 lamport = 2; }
+message Ack {
+  bool ok = 1;
+  int64 lamport = 2;
+  int32 node_id = 3;
+  int32 leader_id = 4;
+  int64 leader_term = 5;
+  bool ready = 6;
+}
+message Ping {
+  int32 from_id = 1;
+  int64 lamport = 2;
+  int32 leader_id = 3;
+  int64 leader_term = 4;
+}
+message ElectionMsg {
+  int32 from_id = 1;
+  int64 lamport = 2;
+  int64 term = 3;
+}
+message ElectionAnswer {
+  bool alive = 1;
+  int64 lamport = 2;
+  int32 leader_id = 3;
+  int64 term = 4;
+}
+message CoordinatorMsg {
+  int32 leader_id = 1;
+  int64 lamport = 2;
+  int64 term = 3;
+}
+message StatusRequest {}
+message NodeStatus {
+  int32 node_id = 1;
+  int32 leader_id = 2;
+  int64 leader_term = 3;
+  bool ready = 4;
+  int32 active_jobs = 5;
+}

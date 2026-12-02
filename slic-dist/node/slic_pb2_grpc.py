@@ -69,6 +69,11 @@ class NodeStub:
                 request_serializer=slic__pb2.Ping.SerializeToString,
                 response_deserializer=slic__pb2.Ack.FromString,
                 _registered_method=True)
+        self.Status = channel.unary_unary(
+                '/slic.Node/Status',
+                request_serializer=slic__pb2.StatusRequest.SerializeToString,
+                response_deserializer=slic__pb2.NodeStatus.FromString,
+                _registered_method=True)
 
 
 class NodeServicer:
@@ -119,6 +124,12 @@ class NodeServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def Status(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_NodeServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -156,6 +167,11 @@ def add_NodeServicer_to_server(servicer, server):
                     servicer.Heartbeat,
                     request_deserializer=slic__pb2.Ping.FromString,
                     response_serializer=slic__pb2.Ack.SerializeToString,
+            ),
+            'Status': grpc.unary_unary_rpc_method_handler(
+                    servicer.Status,
+                    request_deserializer=slic__pb2.StatusRequest.FromString,
+                    response_serializer=slic__pb2.NodeStatus.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -347,6 +363,33 @@ class Node:
             '/slic.Node/Heartbeat',
             slic__pb2.Ping.SerializeToString,
             slic__pb2.Ack.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Status(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/slic.Node/Status',
+            slic__pb2.StatusRequest.SerializeToString,
+            slic__pb2.NodeStatus.FromString,
             options,
             channel_credentials,
             insecure,

@@ -1,0 +1,299 @@
+{
+  "run_id": "cff788c04f014c7f9744160dc8e0af6f",
+  "timestamp_utc": "2026-11-30T17:22:21+00:00",
+  "mode": "managed_local_cluster",
+  "config_file": "C:\\Users\\miria\\OneDrive\\Documentos\\Documents\\GitHub\\Trab Comp Dist\\TPCompDistribuida\\slic-dist\\config.yaml",
+  "requested_participants": [
+    1,
+    2,
+    3
+  ],
+  "repeats": 2,
+  "warmups": 1,
+  "seed": 20261130,
+  "k": 100,
+  "compactness": 10.0,
+  "max_iter": 5,
+  "python": "3.13.14",
+  "platform": "Windows-11-10.0.26200-SP0",
+  "processor": "AMD64 Family 25 Model 97 Stepping 2, AuthenticAMD",
+  "cpu_count": 8,
+  "measurement": {
+    "local": "perf_counter around RGB->Lab conversion and slic_local",
+    "distributed": "client wall time includes status probes, request transfer, RPC and result transfer; server elapsed is exported separately",
+    "server_startup": "excluded for managed clusters; cluster is ready before warmup",
+    "effective_participants": "unique node IDs returned by ImageResult.participants, including leader if it processed a strip"
+  },
+  "scenarios": [
+    {
+      "image": "synthetic-seed-20261130",
+      "width": 128,
+      "height": 128,
+      "requested_participants": 1,
+      "actual_participant_ids_per_run": [
+        [
+          1
+        ],
+        [
+          1
+        ]
+      ],
+      "status": "ok",
+      "error": "",
+      "wall_samples_seconds": [
+        0.2369538999919314,
+        0.24164469999959692
+      ],
+      "server_samples_seconds": [
+        0.22686609999800567,
+        0.2378268000029493
+      ],
+      "adjusted_rand_index_samples": [
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "image": "synthetic-seed-20261130",
+      "width": 128,
+      "height": 128,
+      "requested_participants": 2,
+      "actual_participant_ids_per_run": [
+        [
+          1,
+          2
+        ],
+        [
+          1,
+          2
+        ]
+      ],
+      "status": "ok",
+      "error": "",
+      "wall_samples_seconds": [
+        0.2816986999969231,
+        0.28765100000600796
+      ],
+      "server_samples_seconds": [
+        0.2683428000018466,
+        0.27239700000791345
+      ],
+      "adjusted_rand_index_samples": [
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "image": "synthetic-seed-20261130",
+      "width": 128,
+      "height": 128,
+      "requested_participants": 3,
+      "actual_participant_ids_per_run": [
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          1,
+          2,
+          3
+        ]
+      ],
+      "status": "ok",
+      "error": "",
+      "wall_samples_seconds": [
+        0.3539154000027338,
+        0.3486622000054922
+      ],
+      "server_samples_seconds": [
+        0.33398850000230595,
+        0.33043699999689125
+      ],
+      "adjusted_rand_index_samples": [
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "image": "synthetic-seed-20261131",
+      "width": 256,
+      "height": 256,
+      "requested_participants": 1,
+      "actual_participant_ids_per_run": [
+        [
+          1
+        ],
+        [
+          1
+        ]
+      ],
+      "status": "ok",
+      "error": "",
+      "wall_samples_seconds": [
+        0.7087849999952596,
+        0.6763610999914818
+      ],
+      "server_samples_seconds": [
+        0.6968709999928251,
+        0.6637716999975964
+      ],
+      "adjusted_rand_index_samples": [
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "image": "synthetic-seed-20261131",
+      "width": 256,
+      "height": 256,
+      "requested_participants": 2,
+      "actual_participant_ids_per_run": [
+        [
+          1,
+          2
+        ],
+        [
+          1,
+          2
+        ]
+      ],
+      "status": "ok",
+      "error": "",
+      "wall_samples_seconds": [
+        0.7118157999939285,
+        0.720799699993222
+      ],
+      "server_samples_seconds": [
+        0.6960185000061756,
+        0.7042575000086799
+      ],
+      "adjusted_rand_index_samples": [
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "image": "synthetic-seed-20261131",
+      "width": 256,
+      "height": 256,
+      "requested_participants": 3,
+      "actual_participant_ids_per_run": [
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          1,
+          2,
+          3
+        ]
+      ],
+      "status": "ok",
+      "error": "",
+      "wall_samples_seconds": [
+        0.7821543000027305,
+        0.7998131999920588
+      ],
+      "server_samples_seconds": [
+        0.7597686999943107,
+        0.7870304999960354
+      ],
+      "adjusted_rand_index_samples": [
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "image": "synthetic-seed-20261132",
+      "width": 512,
+      "height": 512,
+      "requested_participants": 1,
+      "actual_participant_ids_per_run": [
+        [
+          1
+        ],
+        [
+          1
+        ]
+      ],
+      "status": "ok",
+      "error": "",
+      "wall_samples_seconds": [
+        3.4524071000050753,
+        3.3579008000087924
+      ],
+      "server_samples_seconds": [
+        3.4247505999956047,
+        3.3386067999963416
+      ],
+      "adjusted_rand_index_samples": [
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "image": "synthetic-seed-20261132",
+      "width": 512,
+      "height": 512,
+      "requested_participants": 2,
+      "actual_participant_ids_per_run": [
+        [
+          1,
+          2
+        ],
+        [
+          1,
+          2
+        ]
+      ],
+      "status": "ok",
+      "error": "",
+      "wall_samples_seconds": [
+        3.6006035000027623,
+        3.3351232999993954
+      ],
+      "server_samples_seconds": [
+        3.576740800010157,
+        3.3120859999908134
+      ],
+      "adjusted_rand_index_samples": [
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "image": "synthetic-seed-20261132",
+      "width": 512,
+      "height": 512,
+      "requested_participants": 3,
+      "actual_participant_ids_per_run": [
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          1,
+          2,
+          3
+        ]
+      ],
+      "status": "ok",
+      "error": "",
+      "wall_samples_seconds": [
+        3.3317406999995,
+        3.407874199998332
+      ],
+      "server_samples_seconds": [
+        3.3158068000047933,
+        3.3818401000025915
+      ],
+      "adjusted_rand_index_samples": [
+        1.0,
+        1.0
+      ]
+    }
+  ]
+}

@@ -1,6 +1,7 @@
 import csv
 import os
 import threading
+from datetime import datetime, timezone
 
 
 class LamportClock:
@@ -38,12 +39,18 @@ def make_logger(node_id, clock):
     open(path, "w").close()  # zera o log a cada execução
     lock = threading.Lock()
 
-    def log(evento, event_type="event", job_id="", message_id="", iteration=""):
+    def log(evento, event_type="event", job_id="", message_id="", iteration="",
+            leader_term=None):
         with lock:
             t = clock.tick()
-            print(f"[L={t:>4}] [nó {node_id}] {evento}", flush=True)
+            recorded_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+            term = leader_term
+            if term is None:
+                provider = getattr(log, "term_provider", None)
+                term = provider() if provider is not None else ""
+            print(f"[{recorded_at}] [L={t:>4}] [nó {node_id}] {evento}", flush=True)
             with open(path, "a", encoding="utf-8", newline="") as f:
-                csv.writer(f).writerow((t, node_id, event_type, job_id,
-                                        message_id, iteration, evento))
+                csv.writer(f).writerow((recorded_at, t, node_id, event_type,
+                                        job_id, message_id, iteration, term, evento))
 
     return log

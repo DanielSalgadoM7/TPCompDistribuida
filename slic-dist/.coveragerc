@@ -1,0 +1,5 @@
+[run]
+# coverage.py instruments child Python processes launched by subprocess.Popen.
+# subprocess enables parallel data files; _exit records the deliberate crash hooks.
+patch = subprocess, _exit
+sigterm = true
