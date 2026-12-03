@@ -221,12 +221,6 @@ cat logs/node_*.log | sort -t, -k2,2n -k3,3n
 
 O worker guarda a faixa Lab, rótulos e resposta da iteração mais recente durante um job. O cache de requisições limita entradas, TTL e bytes de resposta; os jobs de worker têm TTL e quantidade configurados. Isso não equivale a armazenamento durável nem limita todos os buffers temporários por bytes. Uma operação que excede timeout pode continuar executando no worker original.
 
-## Trabalhos futuros e entregas acadêmicas
-
-Para a primeira entrega, o relatório do artigo deve explicar o problema, arquitetura, payloads RPC, Bully, Lamport, desafios e contribuição individual, com evidências de execução realmente coletadas pelo grupo.
-
-Para executar os testes e benchmark, consulte [`tests/README.md`](tests/README.md) e [`benchmarks/README.md`](benchmarks/README.md). Os resultados exportados são específicos da máquina e devem ser analisados antes de afirmar ganho de desempenho. O sistema não implementa réplicas, Two-Phase Commit, checkpoint de jobs, TLS ou autenticação. O relatório histórico de auditoria documenta o estado anterior; estes READMEs descrevem a implementação e validação atuais. Nenhum deles substitui o artigo da disciplina.
-
 ## Validação entre computadores Windows
 
 O roteiro detalhado para validar dois computadores na mesma rede está em [NETWORK_TEST.md](NETWORK_TEST.md). A configuração usa IPs alcançáveis, listener IPv4 `0.0.0.0` e regras de entrada no Firewall do Windows. A execução física em duas máquinas ainda depende do grupo.
