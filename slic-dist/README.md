@@ -136,6 +136,7 @@ python -m pip install -r requirements.txt
 python -m pip install -r requirements-dev.txt
 python -m grpc_tools.protoc -I proto --python_out=node --grpc_python_out=node proto/slic.proto
 ```
+O último comando só é necessário caso o arquivo não exista na pasta.
 
 ### Linux/macOS
 
